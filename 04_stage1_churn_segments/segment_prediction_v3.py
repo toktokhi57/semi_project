@@ -1,0 +1,805 @@
+# -*- coding: utf-8 -*-
+"""
+OTT 고객 세그먼테이션 v2 — 선험적 세그멘테이션(A Priori Segmentation) + 트리모델 8종 튜닝(cv=3)
+
+v1 대비 변경 사항
+    [수정1] '비대칭적 단순화' 제거 → 완전요인설계(full factorial)로 대체.
+      기존 if-elif 우선순위 규칙(전환의향=0이면 나머지 변수 무시하고 무조건 Seg3 등)을
+      버리고, 3개 변수를 모두 대등하게 반영하는 2x2x2 완전요인 조합(SEG_3VAR, 8종) 및
+      비교용으로 2x2 매트릭스(SEG_2VAR, 4종)를 함께 만든다. 어느 쪽도 특정 변수가
+      다른 변수를 "무시하게" 만드는 우선순위 규칙이 없다 — 모든 조합이 대등하게 하나의
+      고유 세그먼트로 매핑된다.
+    [수정2] 의미적으로 모순인 응답 제거 — 가구원수=1명인데 자녀동거여부=예인 116건
+      (전체의 0.69%)은 논리적으로 성립할 수 없는 응답(자녀와 동거한다면서 가구원이
+      본인 1명뿐이라는 모순)이라 원본 로드 직후, 결측치 대체보다도 먼저 제거한다.
+    [수정3] 개방형 구간(6시간 이상, USD 20,000이상 등) 대푯값 처리는 '직전 구간과 동일한
+      폭'을 가정해 중앙값을 쓰는 기존 방식을 유지하되, 이 값이 구조적으로 실제 평균보다
+      낮게 잡힐 수 있다는 점(하단 발화 참고)을 SENSITIVITY_CHECK로 확인할 수 있게 했다.
+    [수정4] 'Entropy=1.0' 표현 완전 삭제. 이 라벨은 통계적으로 "추정"된 군집이 아니라
+      연구자가 정한 규칙으로 "정의"된 라벨이므로, 방법론적으로는 엔트로피 같은
+      확률적 적합도 지표가 애초에 적용되지 않는다. 아래 채팅 답변에서 올바른
+      전문용어(선험적 세그멘테이션/A Priori Segmentation)를 설명한다.
+
+※ pip install scikit-learn xgboost lightgbm catboost matplotlib 필요
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# ══════════════════════════════════════════════════════════════════════════
+# PART A. 데이터 로드 + 모순 응답 제거 + 결측치 처리
+# ══════════════════════════════════════════════════════════════════════════
+
+# df = pd.read_csv('ott_clean_filtered.csv', encoding='cp949')
+df = pd.read_csv('ott_clean_filtered.csv', encoding='cp949')
+
+
+# ── A-1. [수정2] 의미적 모순 응답 제거 ──────────────────────────────────
+# 가구원수=1명(본인 혼자) & 자녀동거여부=예(자녀와 동거) → 논리적으로 양립 불가능.
+n_before = len(df)
+contradiction_mask = (df['가구원수'] == '1명') & (df['자녀동거여부'] == '예')
+n_contradiction = contradiction_mask.sum()
+df = df[~contradiction_mask].reset_index(drop=True)
+print(f'[데이터 정제] 모순 응답(가구원수=1명 & 자녀동거여부=예) {n_contradiction}건 '
+      f'({n_contradiction/n_before*100:.2f}%) 제거 → {n_before} -> {len(df)}')
+
+# ── A-2. 결측치 처리 (원본 동일 로직, 모순 제거 이후 수행) ─────────────
+df['가구원수'] = df.groupby(['연령', '자녀동거여부'])['가구원수'].transform(
+    lambda x: x.fillna(x.mode().iloc[0]) if not x.mode().empty else x
+)
+if df['가구원수'].isnull().any():
+    df['가구원수'] = df['가구원수'].fillna(df['가구원수'].mode().iloc[0])
+
+df['가구월평균소득_USD구간'] = df.groupby('직업')['가구월평균소득_USD구간'].transform(
+    lambda x: x.fillna(x.mode().iloc[0]) if not x.mode().empty else x
+)
+if df['가구월평균소득_USD구간'].isnull().any():
+    df['가구월평균소득_USD구간'] = df['가구월평균소득_USD구간'].fillna(df['가구월평균소득_USD구간'].mode().iloc[0])
+
+# ── A-3. '모르겠다' 분리 ──────────────────────────────────────────────
+df_clean = df[df['신규OTT등장시행동'] != '모르겠다'].copy().reset_index(drop=True)
+df_dontknow = df[df['신규OTT등장시행동'] == '모르겠다'].copy().reset_index(drop=True)
+print(f'전체: {len(df)} / 분석대상(모르겠다 제외): {len(df_clean)} / 모르겠다(최종예측대상): {len(df_dontknow)}')
+
+# ── A-4. [수정3] 개방형 구간 대푯값 — 직전 구간과 동일 폭 가정, 필요시 민감도 확인용 함수 제공
+TIME_MIDPOINT_MAP = {
+    '30분 미만': 0.25, '30분~1시간 미만': 0.75, '1시간~2시간': 1.5, '2시간~3시간 미만': 2.5,
+    '3시간~4시간 미만': 3.5, '4시간~5시간 미만': 4.5, '5시간~6시간': 5.5, '6시간 이상': 6.5,
+}
+
+
+def sensitivity_check_time_midpoint(alt_top_value):
+    """'6시간 이상' 대푯값을 alt_top_value로 바꿨을 때 주간총이용시간 평균이 얼마나
+    달라지는지 확인하는 민감도 체크. 값 자체를 바꾸는 함수가 아니라 참고용 진단 함수."""
+    base = df_clean['하루평균이용시간(주중)'].map(TIME_MIDPOINT_MAP)
+    alt_map = dict(TIME_MIDPOINT_MAP)
+    alt_map['6시간 이상'] = alt_top_value
+    alt = df_clean['하루평균이용시간(주중)'].map(alt_map)
+    pct_top = (df_clean['하루평균이용시간(주중)'] == '6시간 이상').mean() * 100
+    print(f"[민감도체크] '6시간 이상' 응답 비중: {pct_top:.1f}% / "
+          f"기존(6.5) 평균={base.mean():.3f} vs 대안({alt_top_value}) 평균={alt.mean():.3f} "
+          f"(차이 {alt.mean()-base.mean():+.3f}시간)")
+
+
+sensitivity_check_time_midpoint(8.0)  # 예: 상단 개방구간을 더 넓게(6~10시간, 중앙값8) 가정했을 때 영향 확인
+
+# ══════════════════════════════════════════════════════════════════════════
+# PART B. [수정1] 선험적 세그멘테이션(A Priori Segmentation) — 완전요인설계
+#          (엔트로피 언급 없음 — 확률적 적합도 개념이 아니라 규칙 매핑임을 명시)
+# ══════════════════════════════════════════════════════════════════════════
+
+df_clean['전환의향_이진'] = df_clean['신규OTT등장시행동'].apply(lambda x: 1 if x in ['추가구독', '교체구독'] else 0)
+df_clean['해지경험_이진'] = df_clean['해지경험유무'].apply(lambda x: 1 if x == '예' else 0)
+df_clean['피로도_이진'] = df_clean['OTT개수에대한생각'].apply(lambda x: 1 if x in ['많다', '매우많다'] else 0)
+
+# ── B-1. [SEG_2VAR] 전환의향 x 해지경험 — 2x2 매트릭스 (4종) ────────────
+SEG_2VAR_LABELS = {
+    (1, 0): ('SEG2_A', '성장/충성 유저'),      # 전환의향 있음 + 해지경험 없음
+    (1, 1): ('SEG2_B', '활성 스위처'),         # 전환의향 있음 + 해지경험 있음
+    (0, 0): ('SEG2_C', '안정적 정착 유저'),    # 전환의향 없음 + 해지경험 없음
+    (0, 1): ('SEG2_D', '이탈 후 관망 유저'),   # 전환의향 없음 + 해지경험 있음
+}
+df_clean['Segment_2var'] = df_clean.apply(
+    lambda r: SEG_2VAR_LABELS[(r['전환의향_이진'], r['해지경험_이진'])][0], axis=1)
+
+print('\n=== [SEG_2VAR] 전환의향 x 해지경험 — 2x2 매트릭스 분포 ===')
+for code, (c, label) in SEG_2VAR_LABELS.items():
+    pct = (df_clean['Segment_2var'] == c).mean() * 100
+    print(f'  {c} ({label}): {pct:.1f}%')
+
+# ── B-2. [SEG_3VAR] 전환의향 x 해지경험 x 피로도 — 2x2x2 완전요인설계 (8종) ──
+#    ※ if-elif 우선순위 없이 세 변수를 모두 대등하게 반영. 어떤 변수도 다른 두
+#      변수의 값을 "무시"하게 만들지 않는다 — 8개 조합이 각각 독립적인 세그먼트.
+SEG_3VAR_LABELS = {
+    (1, 0, 0): ('SEG3_A', '성장/충성-저피로'),
+    (1, 0, 1): ('SEG3_B', '성장/충성-고피로'),
+    (1, 1, 0): ('SEG3_C', '활성스위처-저피로'),
+    (1, 1, 1): ('SEG3_D', '활성스위처-고피로(구독피로 헤비)'),
+    (0, 0, 0): ('SEG3_E', '안정정착-저피로'),
+    (0, 0, 1): ('SEG3_F', '안정정착-고피로'),
+    (0, 1, 0): ('SEG3_G', '이탈후관망-저피로'),
+    (0, 1, 1): ('SEG3_H', '이탈후관망-고피로'),
+}
+df_clean['Segment_3var'] = df_clean.apply(
+    lambda r: SEG_3VAR_LABELS[(r['전환의향_이진'], r['해지경험_이진'], r['피로도_이진'])][0], axis=1)
+
+print('\n=== [SEG_3VAR] 전환의향 x 해지경험 x 피로도 — 2x2x2 완전요인설계 분포 ===')
+for code, (c, label) in SEG_3VAR_LABELS.items():
+    pct = (df_clean['Segment_3var'] == c).mean() * 100
+    print(f'  {c} ({label}): {pct:.1f}%')
+
+# 실무 하한선(권장 5%) 대비 소규모 세그먼트 경고
+min_pct_3var = df_clean['Segment_3var'].value_counts(normalize=True).min() * 100
+if min_pct_3var < 5.0:
+    print(f'\n⚠ [SEG_3VAR] 최소 세그먼트 비중이 {min_pct_3var:.1f}%로 실무 권장 하한(5%) 미만입니다.'
+          f' 표본이 충분히 크면(수천 건 단위) 분류모델 학습 자체는 가능하지만, 마케팅 실행'
+          f' 관점에서는 소규모 세그먼트의 대표성/타겟팅 효율을 별도로 검토하세요.')
+
+# ══════════════════════════════════════════════════════════════════════════
+# 아래 SEGMENT_MODE를 바꿔서 어느 세그멘테이션으로 분류분석을 돌릴지 선택
+# ══════════════════════════════════════════════════════════════════════════
+
+SEGMENT_MODE = '2var'  # '2var' 또는 '3var' 중 선택 (하단 채팅 답변의 추천 근거 참고)
+
+if SEGMENT_MODE == '2var':
+    TARGET_COL = 'Segment_2var'
+    SEGMENT_LABELS = {c: label for c, label in SEG_2VAR_LABELS.values()}
+    # 2var 모드에서는 피로도가 라벨 생성에 쓰이지 않았으므로 독립변수(X)에 그대로 남겨
+    # 예측력 있는 feature로 활용한다.
+    SOURCE_COLS_TO_EXCLUDE = ['신규OTT등장시행동', '해지경험유무']
+else:
+    TARGET_COL = 'Segment_3var'
+    SEGMENT_LABELS = {c: label for c, label in SEG_3VAR_LABELS.values()}
+    # 3var 모드는 피로도까지 라벨 생성에 썼으므로 X에서 반드시 제외(순환 방지)
+    SOURCE_COLS_TO_EXCLUDE = ['신규OTT등장시행동', '해지경험유무', 'OTT개수에대한생각']
+
+print(f'\n[선택된 세그멘테이션] SEGMENT_MODE = {SEGMENT_MODE!r} -> TARGET_COL = {TARGET_COL!r}')
+
+# ══════════════════════════════════════════════════════════════════════════
+# PART C. 독립변수(X) 구성 — 라벨 생성에 쓴 원문항만 배제 (순서형 정수 인코딩 + 명목형 원-핫)
+# ══════════════════════════════════════════════════════════════════════════
+
+ORDINAL_MAPS = {
+    '연령': ['15-19', '20-24', '25-29', '30-34', '35-39', '40-44', '45-49', '50-54'],
+    '가구원수': ['1명', '2명', '3명', '4명', '5명 이상'],
+    '가구월평균소득_USD구간': ['USD 3,000미만', 'USD 3,000-4,999', 'USD 5,000-7,999',
+                        'USD 8,000-11,999', 'USD 12,000-19,999', 'USD 20,000이상'],
+    'OTT월지불금액_USD구간': ['USD 5미만', 'USD 5-9', 'USD 10-14', 'USD 15-19', 'USD 20-29', 'USD 30이상'],
+    'OTT이용빈도': ['그외', '주1-2일', '주3-4일', '주5-6일', '매일'],
+    '하루평균이용시간(주중)': ['30분 미만', '30분~1시간 미만', '1시간~2시간', '2시간~3시간 미만',
+                        '3시간~4시간 미만', '4시간~5시간 미만', '5시간~6시간', '6시간 이상'],
+    '하루평균이용시간(주말)': ['30분 미만', '30분~1시간 미만', '1시간~2시간', '2시간~3시간 미만',
+                        '3시간~4시간 미만', '4시간~5시간 미만', '5시간~6시간', '6시간 이상'],
+    'OTT개수에대한생각': ['매우적다', '적다', '적당하다', '많다', '매우많다'],
+}
+NOMINAL_COLS_FULL = ['국가명', '성별', '직업', '자녀동거여부', '이용장소(주중)', '이용장소(주말)',
+                     '주이용기기(OTT한정)', '동반시청']
+
+# SOURCE_COLS_TO_EXCLUDE에 포함된 컬럼은 순서형/명목형 목록에서 제외
+ORDINAL_COLS = [c for c in ORDINAL_MAPS if c not in SOURCE_COLS_TO_EXCLUDE]
+NOMINAL_COLS = [c for c in NOMINAL_COLS_FULL if c not in SOURCE_COLS_TO_EXCLUDE]
+FEATURE_COLS = ORDINAL_COLS + NOMINAL_COLS
+
+print(f'[분류분석] 독립변수 {len(FEATURE_COLS)}개 (순서형 {len(ORDINAL_COLS)} + 명목형 {len(NOMINAL_COLS)})')
+print('  순서형:', ORDINAL_COLS)
+print('  명목형:', NOMINAL_COLS)
+
+combined = pd.concat([
+    df_clean[FEATURE_COLS + [TARGET_COL, 'id']].assign(_is_dontknow=0).rename(columns={TARGET_COL: 'Segment'}),
+    df_dontknow[FEATURE_COLS].assign(Segment=np.nan, _is_dontknow=1,
+                                      id=df_dontknow['id'] if 'id' in df_dontknow.columns else np.nan)
+], axis=0, ignore_index=True)
+
+feature_raw = combined[FEATURE_COLS].copy()
+for col in ORDINAL_COLS:
+    order = ORDINAL_MAPS[col]
+    mapping = {cat: i for i, cat in enumerate(order)}
+    missing_cats = set(feature_raw[col].dropna().unique()) - set(mapping.keys())
+    if missing_cats:
+        raise ValueError(f'{col}: 매핑에 없는 카테고리 발견 -> {missing_cats}')
+    feature_raw[col] = feature_raw[col].map(mapping).astype(int)
+
+feature_encoded = pd.get_dummies(feature_raw, columns=NOMINAL_COLS, prefix=NOMINAL_COLS)
+onehot_cols = [c for c in feature_encoded.columns if c not in ORDINAL_COLS]
+feature_encoded[onehot_cols] = feature_encoded[onehot_cols].astype(int)
+feature_cols_final = feature_encoded.columns.tolist()
+
+is_dontknow = combined['_is_dontknow'].values.astype(bool)
+X = feature_encoded.loc[~is_dontknow].reset_index(drop=True)
+y_raw = combined.loc[~is_dontknow, 'Segment'].reset_index(drop=True)
+seg_code_to_int = {c: i for i, c in enumerate(sorted(y_raw.unique()))}
+int_to_seg_code = {i: c for c, i in seg_code_to_int.items()}
+y = y_raw.map(seg_code_to_int)
+X_dontknow = feature_encoded.loc[is_dontknow].reset_index(drop=True)
+dontknow_id = combined.loc[is_dontknow, 'id'].reset_index(drop=True) if 'id' in combined.columns else None
+
+print('\n[분류분석] 최종 feature 개수 (순서형+원-핫):', len(feature_cols_final))
+print('학습 데이터 shape:', X.shape, ' / 모르겠다 데이터 shape:', X_dontknow.shape)
+print('세그먼트 코드 매핑:', {i: f'{c}({SEGMENT_LABELS[c]})' for c, i in seg_code_to_int.items()})
+# ══════════════════════════════════════════════════════════════════════════
+# PART D. Train/Test 분할
+# ══════════════════════════════════════════════════════════════════════════
+
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.utils.class_weight import compute_sample_weight
+from sklearn.metrics import (f1_score, classification_report, confusion_matrix,
+                              cohen_kappa_score, ConfusionMatrixDisplay)
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import (RandomForestClassifier, GradientBoostingClassifier,
+                               ExtraTreesClassifier, AdaBoostClassifier)
+import matplotlib.pyplot as plt
+
+train_x, test_x, train_y, test_y = train_test_split(
+    X, y, test_size=0.20, random_state=42, stratify=y
+)
+
+# 불균형 대응용 sample_weight (class_weight 파라미터가 없는 모델: GB, AdaBoost, XGBoost용)
+sw_train = compute_sample_weight('balanced', train_y)
+
+label_names = [f'{int_to_seg_code[i]}({SEGMENT_LABELS[int_to_seg_code[i]]})' for i in sorted(y.unique())]
+
+
+def evaluate(name, model, sample_weight_for_report=None):
+    """train/test macro F1, gap, kappa를 계산해서 dict로 반환."""
+    pred_train = model.predict(train_x)
+    pred_test = model.predict(test_x)
+    f1_train = f1_score(train_y, pred_train, average='macro')
+    f1_test = f1_score(test_y, pred_test, average='macro')
+    kappa = cohen_kappa_score(test_y, pred_test)
+    return {'f1_train': f1_train, 'f1_test': f1_test, 'gap': f1_train - f1_test, 'kappa': kappa,
+            'pred_test': pred_test}
+
+
+results = {}  # {model_name: {'baseline': {...model, metrics}, 'balanced_tuned': {...}}}
+
+# ══════════════════════════════════════════════════════════════════════════
+# 상태 1) 튜닝 전 기본상태(default 하이퍼파라미터, 불균형처리 없음)
+# 상태 2) 불균형 처리(class_weight/sample_weight) + GridSearchCV 파라미터 확장 튜닝(cv=3)
+# ══════════════════════════════════════════════════════════════════════════
+
+# ── D-1. DecisionTree ───────────────────────────────────────────────────
+print('\n' + '=' * 70 + '\n[DT]\n' + '=' * 70)
+
+dt_base = DecisionTreeClassifier(random_state=42)
+dt_base.fit(train_x, train_y)
+m = evaluate('DT_baseline', dt_base)
+print(f"[DT-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+dt_params = {'max_depth': [3, 4, 5, 6, 8], 'min_samples_leaf': [20, 50, 100], 'min_samples_split': [40, 100]}
+grid_dt = GridSearchCV(DecisionTreeClassifier(random_state=42, class_weight='balanced'),
+                        dt_params, cv=3, scoring='f1_macro', n_jobs=-1)
+grid_dt.fit(train_x, train_y)
+m2 = evaluate('DT_balanced_tuned', grid_dt.best_estimator_)
+print(f"[DT-불균형처리+튜닝] best params: {grid_dt.best_params_}")
+print(f"[DT-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+results['DT'] = {'baseline': (dt_base, m), 'balanced_tuned': (grid_dt.best_estimator_, m2)}
+
+# ── D-2. RandomForest ────────────────────────────────────────────────────
+print('\n' + '=' * 70 + '\n[RF]\n' + '=' * 70)
+
+rf_base = RandomForestClassifier(random_state=42)
+rf_base.fit(train_x, train_y)
+m = evaluate('RF_baseline', rf_base)
+print(f"[RF-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+rf_params = {'n_estimators': [200, 400], 'max_depth': [6, 8, 10, None],
+             'min_samples_leaf': [10, 20, 50], 'max_features': ['sqrt', 'log2']}
+grid_rf = GridSearchCV(RandomForestClassifier(random_state=42, class_weight='balanced_subsample'),
+                        rf_params, cv=3, scoring='f1_macro', n_jobs=-1)
+grid_rf.fit(train_x, train_y)
+m2 = evaluate('RF_balanced_tuned', grid_rf.best_estimator_)
+print(f"[RF-불균형처리+튜닝] best params: {grid_rf.best_params_}")
+print(f"[RF-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+results['RF'] = {'baseline': (rf_base, m), 'balanced_tuned': (grid_rf.best_estimator_, m2)}
+
+# # ── D-3. GradientBoosting ────────────────────────────────────────────────
+# print('\n' + '=' * 70 + '\n[GB]\n' + '=' * 70)
+
+# gb_base = GradientBoostingClassifier(random_state=42)
+# gb_base.fit(train_x, train_y)
+# m = evaluate('GB_baseline', gb_base)
+# print(f"[GB-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+# gb_params = {'n_estimators': [200, 300, 400], 'learning_rate': [0.01, 0.05, 0.1],
+#              'max_depth': [2, 3, 4], 'subsample': [0.7, 0.85, 1.0], 'min_samples_leaf': [10, 20, 50]}
+# grid_gb = GridSearchCV(GradientBoostingClassifier(random_state=42), gb_params,
+#                         cv=3, scoring='f1_macro', n_jobs=-1)
+# grid_gb.fit(train_x, train_y, sample_weight=sw_train)  # GB는 class_weight가 없어 sample_weight로 대응
+# m2 = evaluate('GB_balanced_tuned', grid_gb.best_estimator_)
+# print(f"[GB-불균형처리+튜닝] best params: {grid_gb.best_params_}")
+# print(f"[GB-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+# results['GB'] = {'baseline': (gb_base, m), 'balanced_tuned': (grid_gb.best_estimator_, m2)}
+
+# ── D-4. ExtraTrees ──────────────────────────────────────────────────────
+print('\n' + '=' * 70 + '\n[ET]\n' + '=' * 70)
+
+et_base = ExtraTreesClassifier(random_state=42)
+et_base.fit(train_x, train_y)
+m = evaluate('ET_baseline', et_base)
+print(f"[ET-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+et_params = {'n_estimators': [200, 400], 'max_depth': [6, 8, 10, None],
+             'min_samples_leaf': [10, 20, 50], 'max_features': ['sqrt', 'log2']}
+grid_et = GridSearchCV(ExtraTreesClassifier(random_state=42, class_weight='balanced_subsample'),
+                        et_params, cv=3, scoring='f1_macro', n_jobs=-1)
+grid_et.fit(train_x, train_y)
+m2 = evaluate('ET_balanced_tuned', grid_et.best_estimator_)
+print(f"[ET-불균형처리+튜닝] best params: {grid_et.best_params_}")
+print(f"[ET-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+results['ET'] = {'baseline': (et_base, m), 'balanced_tuned': (grid_et.best_estimator_, m2)}
+
+# ── D-5. AdaBoost ────────────────────────────────────────────────────────
+print('\n' + '=' * 70 + '\n[AdaBoost]\n' + '=' * 70)
+
+ada_base = AdaBoostClassifier(random_state=42)
+ada_base.fit(train_x, train_y)
+m = evaluate('AdaBoost_baseline', ada_base)
+print(f"[AdaBoost-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+# 기본 스텀프(깊이1)가 과소적합 → 베이스 추정기를 깊이3 + class_weight='balanced'로 교체
+ada_base_estimator = DecisionTreeClassifier(max_depth=3, class_weight='balanced', random_state=42)
+ada_params = {'n_estimators': [100, 200, 300], 'learning_rate': [0.05, 0.1, 0.5, 1.0]}
+grid_ada = GridSearchCV(AdaBoostClassifier(estimator=ada_base_estimator, random_state=42),
+                         ada_params, cv=3, scoring='f1_macro', n_jobs=-1)
+grid_ada.fit(train_x, train_y)
+m2 = evaluate('AdaBoost_balanced_tuned', grid_ada.best_estimator_)
+print(f"[AdaBoost-불균형처리+튜닝] best params: {grid_ada.best_params_}")
+print(f"[AdaBoost-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+results['AdaBoost'] = {'baseline': (ada_base, m), 'balanced_tuned': (grid_ada.best_estimator_, m2)}
+
+# ── D-6. XGBoost ─────────────────────────────────────────────────────────
+import xgboost as xgb
+
+print('\n' + '=' * 70 + '\n[XGBoost]\n' + '=' * 70)
+
+xgb_base = xgb.XGBClassifier(random_state=42, eval_metric='mlogloss')
+xgb_base.fit(train_x, train_y)
+m = evaluate('XGBoost_baseline', xgb_base)
+print(f"[XGBoost-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+xgb_params = {'n_estimators': [200, 300], 'max_depth': [4, 6, 8], 'learning_rate': [0.03, 0.05, 0.1],
+              'min_child_weight': [1, 5, 10], 'reg_lambda': [1, 5, 10],
+              'subsample': [0.7, 0.85], 'colsample_bytree': [0.7, 0.85]}
+grid_xgb = GridSearchCV(xgb.XGBClassifier(random_state=42, eval_metric='mlogloss'), xgb_params,
+                         cv=3, scoring='f1_macro', n_jobs=-1)
+grid_xgb.fit(train_x, train_y, sample_weight=sw_train)  # XGBoost도 멀티클래스엔 class_weight가 없어 sample_weight 사용
+m2 = evaluate('XGBoost_balanced_tuned', grid_xgb.best_estimator_)
+print(f"[XGBoost-불균형처리+튜닝] best params: {grid_xgb.best_params_}")
+print(f"[XGBoost-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+results['XGBoost'] = {'baseline': (xgb_base, m), 'balanced_tuned': (grid_xgb.best_estimator_, m2)}
+
+# ── D-7. LightGBM ────────────────────────────────────────────────────────
+import lightgbm as lgb
+
+print('\n' + '=' * 70 + '\n[LightGBM]\n' + '=' * 70)
+
+lgb_base = lgb.LGBMClassifier(random_state=42, verbose=-1)
+lgb_base.fit(train_x, train_y)
+m = evaluate('LightGBM_baseline', lgb_base)
+print(f"[LightGBM-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+lgb_params = {'n_estimators': [200, 300], 'num_leaves': [15, 31, 63],
+              'min_child_samples': [20, 50, 100], 'learning_rate': [0.03, 0.05, 0.1]}
+grid_lgb = GridSearchCV(lgb.LGBMClassifier(random_state=42, verbose=-1, class_weight='balanced'),
+                         lgb_params, cv=3, scoring='f1_macro', n_jobs=-1)
+grid_lgb.fit(train_x, train_y)  # LightGBM은 멀티클래스도 class_weight='balanced' 네이티브 지원
+m2 = evaluate('LightGBM_balanced_tuned', grid_lgb.best_estimator_)
+print(f"[LightGBM-불균형처리+튜닝] best params: {grid_lgb.best_params_}")
+print(f"[LightGBM-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+results['LightGBM'] = {'baseline': (lgb_base, m), 'balanced_tuned': (grid_lgb.best_estimator_, m2)}
+
+# ── D-8. CatBoost ────────────────────────────────────────────────────────
+from catboost import CatBoostClassifier
+
+print('\n' + '=' * 70 + '\n[CatBoost]\n' + '=' * 70)
+
+cat_base = CatBoostClassifier(random_state=42, verbose=0)
+cat_base.fit(train_x, train_y)
+m = evaluate('CatBoost_baseline', cat_base)
+print(f"[CatBoost-기본상태] train F1: {m['f1_train']:.4f} / test F1: {m['f1_test']:.4f} / gap: {m['gap']:.4f}")
+
+cat_params = {'iterations': [200, 300], 'depth': [4, 6, 8], 'learning_rate': [0.03, 0.05, 0.1],
+              'l2_leaf_reg': [3, 5, 10]}
+grid_cat = GridSearchCV(CatBoostClassifier(random_state=42, verbose=0, auto_class_weights='Balanced'),
+                         cat_params, cv=3, scoring='f1_macro', n_jobs=-1)
+grid_cat.fit(train_x, train_y)  # CatBoost는 auto_class_weights='Balanced'로 네이티브 지원
+m2 = evaluate('CatBoost_balanced_tuned', grid_cat.best_estimator_)
+print(f"[CatBoost-불균형처리+튜닝] best params: {grid_cat.best_params_}")
+print(f"[CatBoost-불균형처리+튜닝] train F1: {m2['f1_train']:.4f} / test F1: {m2['f1_test']:.4f} / gap: {m2['gap']:.4f}")
+
+results['CatBoost'] = {'baseline': (cat_base, m), 'balanced_tuned': (grid_cat.best_estimator_, m2)}
+
+# ══════════════════════════════════════════════════════════════════════════
+# PART E. 기본상태 vs 불균형처리+튜닝 — 종합 비교표
+# ══════════════════════════════════════════════════════════════════════════
+
+summary_rows = []
+for name, states in results.items():
+    for state_name, (model, m) in states.items():
+        summary_rows.append({
+            'model': name, '상태': state_name,
+            'train_macro_f1': m['f1_train'], 'test_macro_f1': m['f1_test'],
+            'gap(과적합)': m['gap'], 'kappa': m['kappa'],
+        })
+summary_df = pd.DataFrame(summary_rows).set_index(['model', '상태'])
+print('\n' + '=' * 70 + '\n[PART E] 기본상태 vs 불균형처리+튜닝 — 종합 비교\n' + '=' * 70)
+print(summary_df.round(4))
+
+# 모델별 개선폭(불균형처리+튜닝 test F1 - 기본상태 test F1) 요약
+improve_rows = []
+for name, states in results.items():
+    base_f1 = states['baseline'][1]['f1_test']
+    tuned_f1 = states['balanced_tuned'][1]['f1_test']
+    improve_rows.append({'model': name, 'baseline_test_f1': base_f1, 'balanced_tuned_test_f1': tuned_f1,
+                          '개선폭': tuned_f1 - base_f1})
+improve_df = pd.DataFrame(improve_rows).sort_values('개선폭', ascending=False).set_index('model')
+print('\n[모델별 개선폭 (불균형처리+튜닝 - 기본상태), test macro F1 기준]')
+print(improve_df.round(4))
+
+# 불균형처리+튜닝 상태 기준 상세 리포트
+for name, states in results.items():
+    model, m = states['balanced_tuned']
+    print(f'\n--- {name} (불균형처리+튜닝) ---')
+    print(classification_report(test_y, m['pred_test'], target_names=label_names))
+    print('Confusion Matrix:\n', confusion_matrix(test_y, m['pred_test']))
+
+fig, axes = plt.subplots(2, 4, figsize=(20, 9))
+for ax, (name, states) in zip(axes.flatten(), results.items()):
+    model, m = states['balanced_tuned']
+    cm_i = confusion_matrix(test_y, m['pred_test'])
+    ConfusionMatrixDisplay(confusion_matrix=cm_i, display_labels=sorted(y.unique())).plot(
+        ax=ax, cmap='Blues', values_format='d', colorbar=False)
+    ax.set_title(f'{name}(불균형+튜닝)', fontsize=10)
+plt.tight_layout()
+plt.savefig('segment_balanced_tuned_confusion_matrix.png', dpi=120)
+plt.show()
+
+print('\n[PART E] 위 비교표를 보고 아래 PART F에서 BEST_MODEL_NAME / BEST_STATE를 직접 지정하세요.')
+print('  선택 가능한 모델명:', list(results.keys()))
+
+# [데이터 정제] 모순 응답(가구원수=1명 & 자녀동거여부=예) 116건 (0.69%) 제거 → 16743 -> 16627
+# 전체: 16627 / 분석대상(모르겠다 제외): 14750 / 모르겠다(최종예측대상): 1877
+# [민감도체크] '6시간 이상' 응답 비중: 12.7% / 기존(6.5) 평균=3.007 vs 대안(8.0) 평균=3.197 (차이 +0.190시간)
+
+# === [SEG_2VAR] 전환의향 x 해지경험 — 2x2 매트릭스 분포 ===
+#   SEG2_A (성장/충성 유저): 35.1%
+#   SEG2_B (활성 스위처): 47.3%
+#   SEG2_C (안정적 정착 유저): 9.7%
+#   SEG2_D (이탈 후 관망 유저): 7.9%
+
+# === [SEG_3VAR] 전환의향 x 해지경험 x 피로도 — 2x2x2 완전요인설계 분포 ===
+#   SEG3_A (성장/충성-저피로): 25.7%
+#   SEG3_B (성장/충성-고피로): 9.5%
+#   SEG3_C (활성스위처-저피로): 28.7%
+#   SEG3_D (활성스위처-고피로(구독피로 헤비)): 18.6%
+#   SEG3_E (안정정착-저피로): 7.5%
+#   SEG3_F (안정정착-고피로): 2.2%
+#   SEG3_G (이탈후관망-저피로): 5.2%
+#   SEG3_H (이탈후관망-고피로): 2.7%
+
+# ⚠ [SEG_3VAR] 최소 세그먼트 비중이 2.2%로 실무 권장 하한(5%) 미만입니다. 표본이 충분히 크면(수천 건 단위) 분류모델 학습 자체는 가능하지만, 마케팅 실행 관점에서는 소규모 세그먼트의 대표성/타겟팅 효율을 별도로 검토하세요.
+
+# [선택된 세그멘테이션] SEGMENT_MODE = '2var' -> TARGET_COL = 'Segment_2var'
+# [분류분석] 독립변수 16개 (순서형 8 + 명목형 8)
+#   순서형: ['연령', '가구원수', '가구월평균소득_USD구간', 'OTT월지불금액_USD구간', 'OTT이용빈도', '하루평균이용시간(주중)', '하루평균이용시간(주말)', 'OTT개수에대한생각']
+#   명목형: ['국가명', '성별', '직업', '자녀동거여부', '이용장소(주중)', '이용장소(주말)', '주이용기기(OTT한정)', '동반시청']
+
+# [분류분석] 최종 feature 개수 (순서형+원-핫): 56
+# 학습 데이터 shape: (14750, 56)  / 모르겠다 데이터 shape: (1877, 56)
+# 세그먼트 코드 매핑: {0: 'SEG2_A(성장/충성 유저)', 1: 'SEG2_B(활성 스위처)', 2: 'SEG2_C(안정적 정착 유저)', 3: 'SEG2_D(이탈 후 관망 유저)'}
+
+# ======================================================================
+# [DT]
+# ======================================================================
+# [DT-기본상태] train F1: 0.9991 / test F1: 0.4054 / gap: 0.5937
+# [DT-불균형처리+튜닝] best params: {'max_depth': 3, 'min_samples_leaf': 20, 'min_samples_split': 40}
+# [DT-불균형처리+튜닝] train F1: 0.3291 / test F1: 0.3555 / gap: -0.0264
+
+# ======================================================================
+# [RF]
+# ======================================================================
+# [RF-기본상태] train F1: 0.9991 / test F1: 0.4394 / gap: 0.5597
+# [RF-불균형처리+튜닝] best params: {'max_depth': None, 'max_features': 'sqrt', 'min_samples_leaf': 10, 'n_estimators': 400}
+# [RF-불균형처리+튜닝] train F1: 0.6028 / test F1: 0.4112 / gap: 0.1916
+
+# ======================================================================
+# [ET]
+# ======================================================================
+# [ET-기본상태] train F1: 0.9991 / test F1: 0.4388 / gap: 0.5602
+# [ET-불균형처리+튜닝] best params: {'max_depth': None, 'max_features': 'sqrt', 'min_samples_leaf': 10, 'n_estimators': 400}
+# [ET-불균형처리+튜닝] train F1: 0.5771 / test F1: 0.4007 / gap: 0.1764
+
+# ======================================================================
+# [AdaBoost]
+# ======================================================================
+# [AdaBoost-기본상태] train F1: 0.2729 / test F1: 0.2803 / gap: -0.0074
+# [AdaBoost-불균형처리+튜닝] best params: {'learning_rate': 0.05, 'n_estimators': 100}
+# [AdaBoost-불균형처리+튜닝] train F1: 0.3291 / test F1: 0.3555 / gap: -0.0264
+
+# ======================================================================
+# [XGBoost]
+# ======================================================================
+# [XGBoost-기본상태] train F1: 0.7558 / test F1: 0.4174 / gap: 0.3384
+# [XGBoost-불균형처리+튜닝] best params: {'colsample_bytree': 0.7, 'learning_rate': 0.03, 'max_depth': 8, 'min_child_weight': 1, 'n_estimators': 200, 'reg_lambda': 1, 'subsample': 0.85}
+# [XGBoost-불균형처리+튜닝] train F1: 0.6797 / test F1: 0.4236 / gap: 0.2561
+
+# ======================================================================
+# [LightGBM]
+# ======================================================================
+# [LightGBM-기본상태] train F1: 0.5376 / test F1: 0.3874 / gap: 0.1502
+# [LightGBM-불균형처리+튜닝] best params: {'learning_rate': 0.1, 'min_child_samples': 20, 'n_estimators': 200, 'num_leaves': 63}
+# [LightGBM-불균형처리+튜닝] train F1: 0.8932 / test F1: 0.4303 / gap: 0.4629
+
+# ======================================================================
+# [CatBoost]
+# ======================================================================
+# [CatBoost-기본상태] train F1: 0.7325 / test F1: 0.3982 / gap: 0.3343
+# [CatBoost-불균형처리+튜닝] best params: {'depth': 8, 'iterations': 300, 'l2_leaf_reg': 3, 'learning_rate': 0.1}
+# [CatBoost-불균형처리+튜닝] train F1: 0.7861 / test F1: 0.4128 / gap: 0.3733
+
+# ======================================================================
+# [PART E] 기본상태 vs 불균형처리+튜닝 — 종합 비교
+# ======================================================================
+#                          train_macro_f1  test_macro_f1  gap(과적합)   kappa
+# model    상태                                                             
+# DT       baseline                0.9991         0.4054    0.5937  0.2230
+#          balanced_tuned          0.3291         0.3555   -0.0264  0.2030
+# RF       baseline                0.9991         0.4394    0.5597  0.2973
+#          balanced_tuned          0.6028         0.4112    0.1916  0.2497
+# ET       baseline                0.9991         0.4388    0.5602  0.2906
+#          balanced_tuned          0.5771         0.4007    0.1764  0.2327
+# AdaBoost baseline                0.2729         0.2803   -0.0074  0.1789
+#          balanced_tuned          0.3291         0.3555   -0.0264  0.2030
+# XGBoost  baseline                0.7558         0.4174    0.3384  0.2734
+#          balanced_tuned          0.6797         0.4236    0.2561  0.2640
+# LightGBM baseline                0.5376         0.3874    0.1502  0.2684
+#          balanced_tuned          0.8932         0.4303    0.4629  0.2695
+# CatBoost baseline                0.7325         0.3982    0.3343  0.2678
+#          balanced_tuned          0.7861         0.4128    0.3733  0.2483
+
+# [모델별 개선폭 (불균형처리+튜닝 - 기본상태), test macro F1 기준]
+#           baseline_test_f1  balanced_tuned_test_f1     개선폭
+# model                                                     
+# AdaBoost            0.2803                  0.3555  0.0752
+# LightGBM            0.3874                  0.4303  0.0429
+# CatBoost            0.3982                  0.4128  0.0146
+# XGBoost             0.4174                  0.4236  0.0062
+# RF                  0.4394                  0.4112 -0.0282
+# ET                  0.4388                  0.4007 -0.0381
+# DT                  0.4054                  0.3555 -0.0498
+
+# --- DT (불균형처리+튜닝) ---
+#                     precision    recall  f1-score   support
+
+#   SEG2_A(성장/충성 유저)       0.59      0.32      0.42      1036
+#     SEG2_B(활성 스위처)       0.55      0.80      0.65      1395
+#  SEG2_C(안정적 정착 유저)       0.28      0.30      0.29       286
+# SEG2_D(이탈 후 관망 유저)       0.15      0.04      0.06       233
+
+#           accuracy                           0.52      2950
+#          macro avg       0.39      0.36      0.36      2950
+#       weighted avg       0.51      0.52      0.49      2950
+
+# Confusion Matrix:
+#  [[ 335  586  101   14]
+#  [ 158 1117   86   34]
+#  [  51  147   85    3]
+#  [  23  170   31    9]]
+
+# --- RF (불균형처리+튜닝) ---
+#                     precision    recall  f1-score   support
+
+#   SEG2_A(성장/충성 유저)       0.56      0.47      0.51      1036
+#     SEG2_B(활성 스위처)       0.65      0.52      0.58      1395
+#  SEG2_C(안정적 정착 유저)       0.27      0.53      0.35       286
+# SEG2_D(이탈 후 관망 유저)       0.16      0.26      0.20       233
+
+#           accuracy                           0.49      2950
+#          macro avg       0.41      0.45      0.41      2950
+#       weighted avg       0.54      0.49      0.50      2950
+
+# Confusion Matrix:
+#  [[485 267 185  99]
+#  [302 732 188 173]
+#  [ 52  41 153  40]
+#  [ 32  90  50  61]]
+
+# --- ET (불균형처리+튜닝) ---
+#                     precision    recall  f1-score   support
+
+#   SEG2_A(성장/충성 유저)       0.56      0.42      0.48      1036
+#     SEG2_B(활성 스위처)       0.64      0.50      0.56      1395
+#  SEG2_C(안정적 정착 유저)       0.26      0.55      0.35       286
+# SEG2_D(이탈 후 관망 유저)       0.16      0.33      0.21       233
+
+#           accuracy                           0.46      2950
+#          macro avg       0.40      0.45      0.40      2950
+#       weighted avg       0.54      0.46      0.48      2950
+
+# Confusion Matrix:
+#  [[439 263 196 138]
+#  [266 691 209 229]
+#  [ 51  40 156  39]
+#  [ 27  81  49  76]]
+
+# --- AdaBoost (불균형처리+튜닝) ---
+#                     precision    recall  f1-score   support
+
+#   SEG2_A(성장/충성 유저)       0.59      0.32      0.42      1036
+#     SEG2_B(활성 스위처)       0.55      0.80      0.65      1395
+#  SEG2_C(안정적 정착 유저)       0.28      0.30      0.29       286
+# SEG2_D(이탈 후 관망 유저)       0.15      0.04      0.06       233
+
+#           accuracy                           0.52      2950
+#          macro avg       0.39      0.36      0.36      2950
+#       weighted avg       0.51      0.52      0.49      2950
+
+# Confusion Matrix:
+#  [[ 335  586  101   14]
+#  [ 158 1117   86   34]
+#  [  51  147   85    3]
+#  [  23  170   31    9]]
+
+# --- XGBoost (불균형처리+튜닝) ---
+#                     precision    recall  f1-score   support
+
+#   SEG2_A(성장/충성 유저)       0.57      0.50      0.53      1036
+#     SEG2_B(활성 스위처)       0.66      0.52      0.58      1395
+#  SEG2_C(안정적 정착 유저)       0.27      0.49      0.35       286
+# SEG2_D(이탈 후 관망 유저)       0.18      0.33      0.23       233
+
+#           accuracy                           0.49      2950
+#          macro avg       0.42      0.46      0.42      2950
+#       weighted avg       0.55      0.49      0.51      2950
+
+# Confusion Matrix:
+#  [[516 246 165 109]
+#  [302 729 165 199]
+#  [ 62  42 139  43]
+#  [ 33  87  37  76]]
+
+# --- LightGBM (불균형처리+튜닝) ---
+#                     precision    recall  f1-score   support
+
+#   SEG2_A(성장/충성 유저)       0.54      0.55      0.54      1036
+#     SEG2_B(활성 스위처)       0.64      0.58      0.61      1395
+#  SEG2_C(안정적 정착 유저)       0.32      0.38      0.35       286
+# SEG2_D(이탈 후 관망 유저)       0.20      0.24      0.22       233
+
+#           accuracy                           0.52      2950
+#          macro avg       0.42      0.44      0.43      2950
+#       weighted avg       0.54      0.52      0.53      2950
+
+# Confusion Matrix:
+#  [[567 293 111  65]
+#  [360 816  99 120]
+#  [ 81  62 109  34]
+#  [ 44 112  21  56]]
+
+# --- CatBoost (불균형처리+튜닝) ---
+#                     precision    recall  f1-score   support
+
+#   SEG2_A(성장/충성 유저)       0.54      0.51      0.53      1036
+#     SEG2_B(활성 스위처)       0.63      0.54      0.58      1395
+#  SEG2_C(안정적 정착 유저)       0.27      0.43      0.33       286
+# SEG2_D(이탈 후 관망 유저)       0.18      0.25      0.21       233
+
+#           accuracy                           0.50      2950
+#          macro avg       0.41      0.43      0.41      2950
+#       weighted avg       0.53      0.50      0.51      2950
+
+# Confusion Matrix:
+#  [[533 284 146  73]
+#  [333 753 154 155]
+#  [ 81  48 123  34]
+#  [ 40 101  34  58]]
+#   plt.tight_layout()
+#   plt.tight_layout()
+#   plt.tight_layout()
+#   plt.tight_layout()
+#   plt.tight_layout()
+#   plt.savefig('segment_balanced_tuned_confusion_matrix.png', dpi=120)
+#   plt.savefig('segment_balanced_tuned_confusion_matrix.png', dpi=120)
+#   plt.savefig('segment_balanced_tuned_confusion_matrix.png', dpi=120)
+#   plt.savefig('segment_balanced_tuned_confusion_matrix.png', dpi=120)
+#   plt.savefig('segment_balanced_tuned_confusion_matrix.png', dpi=120)
+
+# [PART E] 위 비교표를 보고 아래 PART F에서 BEST_MODEL_NAME / BEST_STATE를 직접 지정하세요.
+#   선택 가능한 모델명: ['DT', 'RF', 'ET', 'AdaBoost', 'XGBoost', 'LightGBM', 'CatBoost']
+# D:\anaconda3\Lib\site-packages\ipykernel\eventloops.py:145: UserWarning: Glyph 48520 (\N{HANGUL SYLLABLE BUL}) missing from font(s) DejaVu Sans.
+#   el.exec() if hasattr(el, "exec") else el.exec_()
+# D:\anaconda3\Lib\site-packages\ipykernel\eventloops.py:145: UserWarning: Glyph 44512 (\N{HANGUL SYLLABLE GYUN}) missing from font(s) DejaVu Sans.
+#   el.exec() if hasattr(el, "exec") else el.exec_()
+# D:\anaconda3\Lib\site-packages\ipykernel\eventloops.py:145: UserWarning: Glyph 54805 (\N{HANGUL SYLLABLE HYEONG}) missing from font(s) DejaVu Sans.
+#   el.exec() if hasattr(el, "exec") else el.exec_()
+# D:\anaconda3\Lib\site-packages\ipykernel\eventloops.py:145: UserWarning: Glyph 53916 (\N{HANGUL SYLLABLE TYU}) missing from font(s) DejaVu Sans.
+#   el.exec() if hasattr(el, "exec") else el.exec_()
+# D:\anaconda3\Lib\site-packages\ipykernel\eventloops.py:145: UserWarning: Glyph 45789 (\N{HANGUL SYLLABLE NING}) missing from font(s) DejaVu Sans.
+#   el.exec() if hasattr(el, "exec") else el.exec_()
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# PART F. 최종 모델 선정(수동) + 변수중요도
+# ══════════════════════════════════════════════════════════════════════════
+
+BEST_MODEL_NAME = 'LightGBM'      # <- 선택지: 'DT','RF','GB','ET','AdaBoost','XGBoost','LightGBM','CatBoost'
+BEST_STATE = 'balanced_tuned'     # <- 선택지: 'baseline' 또는 'balanced_tuned'
+
+if BEST_MODEL_NAME not in results:
+    raise ValueError(f"'{BEST_MODEL_NAME}'은 결과에 없는 모델명입니다. 다음 중 하나로 지정하세요: {list(results.keys())}")
+if BEST_STATE not in results[BEST_MODEL_NAME]:
+    raise ValueError(f"BEST_STATE는 'baseline' 또는 'balanced_tuned' 중 하나여야 합니다.")
+
+best_model, best_metrics = results[BEST_MODEL_NAME][BEST_STATE]
+
+print(f'\n===== [PART F] 최종 선정 모델: {BEST_MODEL_NAME} ({BEST_STATE}) =====')
+print(f"train macro F1: {best_metrics['f1_train']:.4f} / test macro F1: {best_metrics['f1_test']:.4f} "
+      f"/ gap(과적합): {best_metrics['gap']:.4f} / kappa: {best_metrics['kappa']:.4f}")
+
+cm = confusion_matrix(test_y, best_metrics['pred_test'])
+print('\nConfusion Matrix:\n', cm)
+
+plt.figure(figsize=(7, 7))
+disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=label_names)
+disp.plot(cmap='Blues', values_format='d')
+plt.xticks(rotation=45, ha='right')
+plt.title(f'{BEST_MODEL_NAME}({BEST_STATE}) — Confusion Matrix ({SEGMENT_MODE})')
+plt.tight_layout()
+plt.savefig('segment_best_model_confusion_matrix.png', dpi=120)
+plt.show()
+
+if hasattr(best_model, 'feature_importances_'):
+    raw_importance = pd.Series(best_model.feature_importances_, index=feature_cols_final)
+
+    def to_original_var(col):
+        if col in ORDINAL_COLS:
+            return col
+        for nc in NOMINAL_COLS:
+            if col.startswith(nc + '_'):
+                return nc
+        return col
+
+    grouped_importance = raw_importance.groupby(to_original_var).sum().sort_values(ascending=False)
+    print('\n===== 변수중요도 (원 변수 단위) =====')
+    print(grouped_importance)
+
+    plt.figure(figsize=(8, 6))
+    grouped_importance.plot(kind='barh')
+    plt.gca().invert_yaxis()
+    plt.title(f'{BEST_MODEL_NAME}({BEST_STATE}) 변수중요도 (원 변수 단위)')
+    plt.xlabel('Importance (합산)')
+    plt.tight_layout()
+    plt.savefig('segment_feature_importance.png', dpi=120)
+    plt.show()
+
+# ══════════════════════════════════════════════════════════════════════════
+# PART G. '모르겠다' 응답자 세그먼트 예측 및 저장
+# ══════════════════════════════════════════════════════════════════════════
+
+pred_segment_dontknow_int = best_model.predict(X_dontknow)
+pred_segment_dontknow_code = pd.Series(pred_segment_dontknow_int).map(int_to_seg_code)
+df_dontknow_result = pd.DataFrame({'predicted_segment_code': pred_segment_dontknow_code})
+df_dontknow_result['predicted_segment_label'] = df_dontknow_result['predicted_segment_code'].map(SEGMENT_LABELS)
+if dontknow_id is not None:
+    df_dontknow_result.insert(0, 'id', dontknow_id)
+
+print('\n===== "모르겠다" 고객의 예측 세그먼트 분포 =====')
+print((df_dontknow_result['predicted_segment_code'].value_counts(normalize=True).sort_index() * 100).round(1))
+
+if hasattr(best_model, 'predict_proba'):
+    proba = best_model.predict_proba(X_dontknow)
+    proba_cols = [f'{int_to_seg_code[i]}_prob' for i in range(proba.shape[1])]
+    proba_df = pd.DataFrame(proba, columns=proba_cols)
+    df_dontknow_result = pd.concat([df_dontknow_result.reset_index(drop=True), proba_df], axis=1)
+
+df_dontknow_result.to_csv(f'dontknow_predicted_segment_{SEGMENT_MODE}.csv', index=False, encoding='utf-8-sig')
+print(f'\n[최종 저장 완료] dontknow_predicted_segment_{SEGMENT_MODE}.csv')
+print('\n========== 파이프라인 종료 ==========')
