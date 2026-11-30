@@ -1,0 +1,29 @@
+# 데이터 (원자료·가공 데이터는 올리지 않음)
+data/
+*.csv
+!06_stage_b_country_dependence/v14_model_performance.csv
+!requirements.txt
+*.xlsx
+*.xls
+
+# 모델·중간 산출물
+*.pkl
+*.npy
+*.joblib
+output/
+catboost_info/
+
+# 발표자료·문서 원본
+*.pptx
+*.docx
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# IDE / OS
+.spyder-py3/
+.vscode/
+.idea/
+.DS_Store
